@@ -1,68 +1,67 @@
-import { promises as fs } from "node:fs";
-import path from "node:path";
+import "dotenv/config";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { buildSeed } from "./seed";
 import type { DemoDb } from "./types";
 
-const DATA_DIR =
-  process.env.DEMO_DATA_DIR ?? path.join(process.cwd(), ".data");
-const DATA_FILE = path.join(DATA_DIR, "demo.json");
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
 
-let writeQueue: Promise<unknown> = Promise.resolve();
-let cache: { mtimeMs: number; db: DemoDb } | null = null;
-
-async function writeRaw(db: DemoDb): Promise<void> {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  const tmp = `${DATA_FILE}.${process.pid}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(db, null, 2), "utf8");
-  await fs.rename(tmp, DATA_FILE);
-  cache = null;
+if (!SUPABASE_SERVICE_ROLE_KEY || !SUPABASE_URL) {
+  throw new Error(
+    "Faltan credenciales de Supabase: SUPABASE_SERVICE_ROLE_KEY y NEXT_PUBLIC_SUPABASE_URL son obligatorios."
+  );
 }
 
-async function seedIfMissing(): Promise<void> {
-  try {
-    await fs.access(DATA_FILE);
-  } catch {
-    await writeRaw(buildSeed());
+export const supabase = createSupabaseAdminClient();
+export { buildSeed };
+
+const SUPPABASE_DEMO_KEY = "demo";
+
+async function readSupabaseDb(): Promise<DemoDb> {
+  const { data, error } = await supabase
+    .from("demo_state")
+    .select("value")
+    .eq("key", SUPPABASE_DEMO_KEY)
+    .single();
+
+  if (error || !data?.value) {
+    const seed: DemoDb = buildSeed();
+    await upsertSupabaseDb(seed);
+    return seed;
   }
+
+  return data.value as DemoDb;
+}
+
+async function upsertSupabaseDb(db: DemoDb): Promise<void> {
+  await supabase.from("demo_state").upsert(
+    {
+      key: SUPPABASE_DEMO_KEY,
+      value: JSON.stringify(db),
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "key" }
+  );
 }
 
 export async function readDb(): Promise<DemoDb> {
-  await seedIfMissing();
-  const stat = await fs.stat(DATA_FILE);
-  if (cache && cache.mtimeMs === stat.mtimeMs) {
-    return structuredClone(cache.db);
-  }
-  const raw = await fs.readFile(DATA_FILE, "utf8");
-  const db = JSON.parse(raw) as DemoDb;
-  // Migración ligera para archivos demo creados antes del odontograma.
-  if (!Array.isArray(db.odontogramEvents)) db.odontogramEvents = [];
-  cache = { mtimeMs: stat.mtimeMs, db };
-  return structuredClone(db);
+  return readSupabaseDb();
 }
 
-/**
- * Lee, transforma y escribe el archivo de demo de forma serializada.
- * Suficiente para un demo de un solo proceso; en producción se usa Postgres.
- */
 export async function mutateDb<T>(
   fn: (db: DemoDb) => T | Promise<T>,
 ): Promise<T> {
   const run = async () => {
     const db = await readDb();
     const result = await fn(db);
-    await writeRaw(db);
+    await upsertSupabaseDb(db);
     return result;
   };
-  const next = writeQueue.then(run, run);
-  writeQueue = next.then(
-    () => undefined,
-    () => undefined,
-  );
-  return next;
+  return run();
 }
 
 export async function resetDb(): Promise<DemoDb> {
   const db = buildSeed();
-  await writeRaw(db);
+  await upsertSupabaseDb(db);
   return db;
 }
